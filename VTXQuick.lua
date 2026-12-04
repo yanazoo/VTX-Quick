@@ -84,6 +84,7 @@ local favLookup = {}  -- { ["R1"]=true, ... } for O(1) lookup
 local exitScript = false
 local dirtyAll = false
 local bwItemsDirty = true  -- invalidate B&W item cache
+local bandDirty = false
 ---- [3] Favorites Persistence ----
 local function sortFavorites()
   table.sort(favorites, function(a, b)
@@ -635,7 +636,6 @@ end
 local ui = {
   bandBtns = {},
 }
-local bandDirty = false
 local function updateBandUi()
   bandDirty = true
   bwItemsDirty = true
