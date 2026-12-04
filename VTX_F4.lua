@@ -6,14 +6,15 @@ local BAND, CH = "F", 4
 -- 全 VTX_xx スクリプトで 1 つの CRSF 通信エンジンを共有する。
 -- crossfireTelemetryPop() は取り出すと消える共有キューなので、
 -- 受信処理を 1 か所にまとめないとスクリプト同士で応答を奪い合ってしまう。
-local E = VTXQ_ENGINE_V2
+local E = VTXQ_ENGINE_V3
 if not E then
   local MOD, HND, RAD = 0xEE, 0xEF, 0xEA
   local PING, DINFO, PENTRY, PREAD, PWRITE = 0x28, 0x29, 0x2B, 0x2C, 0x2D
-  local T_PING, T_ENUM, T_WRITE, T_SEND = 30, 100, 15, 20  -- 10ms 単位
-  local ENUM_RETRY, WRITE_RETRY, REQ_RETRY = 5, 3, 2
+  -- 10ms 単位。T_READ は公式 elrsV3.lua と同じ 0.5 秒
+  local T_PING, T_READ, T_GAP, T_SEND = 30, 50, 5, 20
+  local READ_RETRY, SEND_RETRY, REQ_RETRY = 5, 3, 3
   local BV = { A = 1, B = 2, E = 3, F = 4, R = 5 }
-  local S = { PING = 1, ENUM = 2, READY = 3, WBAND = 4, WCHAN = 5, WSEND = 6, WCONF = 7 }
+  local S = { PING = 1, ENUM = 2, READY = 3, WBAND = 4, WCHAN = 5, VBAND = 6, VCHAN = 7, WSEND = 8 }
 
   E = { s = S.PING, t = -1000, fc = 0, li = 0, cb = {}, ci = 0, er = 0, wr = 0,
         bopt = {}, bmin = 0, cmin = 0 }
@@ -45,7 +46,7 @@ if not E then
   end
 
   local function write(id, val, ns)
-    E.s = ns; E.wid = id; E.wval = val; E.wr = 0
+    E.s = ns
     push(PWRITE, { MOD, HND, id, val })
   end
 
@@ -70,28 +71,75 @@ if not E then
     nextField()
   end
 
+  -- 項目データ: parent, type, name\0, [options\0 (TEXT_SELECTION)], value, min, max, ...
+  local function fieldValue(d)
+    local ft = d[2] % 128
+    local _, i = str(d, 3)
+    if ft == 9 then _, i = str(d, i) end
+    return d[i], d[i + 1]
+  end
+
   local function onField(id, d)
-    if #d < 3 then return end
     local pa, ft = d[1], d[2] % 128
-    local nm, i = str(d, 3)
-    local opts = ""
-    if ft == 9 then opts, i = str(d, i) end
-    local mn = 0
-    if ft <= 9 then mn = d[i + 1] or 0 end  -- value, min, max の順
+    local nm = str(d, 3)
+    -- VTX フォルダ名は "VTX Administrator" または "VTX Admin (R:2:1)" のような動的名
     if ft == 11 and string.find(string.upper(nm), "VTX") then
       E.vf = id
     elseif E.vf and pa == E.vf then
       local n = string.lower(nm)
-      if n == "band" then
-        E.bf, E.bmin, E.bopt = id, mn, {}
+      if n == "band" and ft == 9 then
+        local _, i = str(d, 3)
+        local opts = str(d, i)
+        local _, mn = fieldValue(d)
+        E.bf, E.bmin, E.bopt = id, mn or 0, {}
         for o in string.gmatch(opts .. ";", "([^;]*);") do
           if o ~= "" then E.bopt[#E.bopt + 1] = o end
         end
-      elseif n == "channel" then
-        E.cf, E.cmin = id, mn
-      elseif string.find(n, "send") then
+      elseif n == "channel" and ft <= 9 then
+        local _, mn = fieldValue(d)
+        E.cf, E.cmin = id, mn or 0
+      elseif string.find(n, "send") and ft == 13 then
         E.sf = id
       end
+    end
+  end
+
+  local function bandValue(b)
+    for i, n in ipairs(E.bopt) do
+      if n == b then return E.bmin + i - 1 end
+    end
+    return BV[b]
+  end
+
+  local function startWrite()
+    E.cur.bv = bandValue(E.cur.b)
+    E.cur.cv = E.cmin + E.cur.c - 1
+    write(E.bf, E.cur.bv, S.WBAND)
+  end
+
+  -- 書き戻し確認に失敗したら書き込みからやり直す。何度も失敗したら接続をやり直して再実行
+  local function retryWrite()
+    E.cur.n = (E.cur.n or 0) + 1
+    if E.cur.n < REQ_RETRY then
+      startWrite()
+    else
+      if E.cur.n == REQ_RETRY then E.req = E.req or E.cur end
+      E.cur = nil
+      ping()
+    end
+  end
+
+  -- 読み込んだ項目データ（全チャンク）を受け取ったとき
+  local function onComplete(d)
+    E.er = 0
+    if #d < 3 then
+      if E.s == S.ENUM then nextField() else retryWrite() end
+    elseif E.s == S.ENUM then
+      onField(E.li, d); nextField()
+    elseif E.s == S.VBAND then
+      if fieldValue(d) == E.cur.bv then E.s = S.VCHAN; readField(E.cf) else retryWrite() end
+    elseif E.s == S.VCHAN then
+      if fieldValue(d) == E.cur.cv then E.wr = 0; write(E.sf, 1, S.WSEND) else retryWrite() end
     end
   end
 
@@ -101,7 +149,7 @@ if not E then
     E.rem = d[4]
     for i = 5, #d do E.cb[#E.cb + 1] = d[i] end
     if d[4] > 0 then
-      if not E.vf then
+      if E.s == S.ENUM and not E.vf then
         -- VTX フォルダ発見前は、複数チャンクに分かれた無関係な項目を読み飛ばす
         local ft = E.cb[2] and (E.cb[2] % 128) or 255
         local nm = str(E.cb, 3)
@@ -113,51 +161,7 @@ if not E then
       push(PREAD, { MOD, HND, E.li, E.ci })
       return
     end
-    onField(E.li, E.cb)
-    E.er = 0
-    nextField()
-  end
-
-  local function bandValue(b)
-    for i, n in ipairs(E.bopt) do
-      if n == b then return E.bmin + i - 1 end
-    end
-    return BV[b]
-  end
-
-  local function startWrite()
-    local r = E.req
-    E.req = nil
-    local bv = bandValue(r.b)
-    if not bv then return end
-    E.cur = r
-    write(E.bf, bv, S.WBAND)
-  end
-
-  -- 書き込み応答を受けたら次の手順へ
-  local function step()
-    if E.s == S.WBAND then write(E.cf, E.cmin + E.cur.c - 1, S.WCHAN)
-    elseif E.s == S.WCHAN then write(E.sf, 1, S.WSEND)
-    elseif E.s == S.WSEND then write(E.sf, 4, S.WCONF)
-    elseif E.s == S.WCONF then E.cur = nil; E.s = S.READY
-    end
-  end
-
-  local function onWriteTimeout()
-    if E.s == S.WCONF then
-      step()
-    elseif E.wr < WRITE_RETRY then
-      E.wr = E.wr + 1
-      push(PWRITE, { MOD, HND, E.wid, E.wval })
-    elseif E.s == S.WSEND or (E.cur.n or 0) >= REQ_RETRY then
-      step()
-    else
-      -- バンド/チャンネルの書き込みが確認できないまま Send しない: 接続をやり直して再実行
-      E.cur.n = (E.cur.n or 0) + 1
-      E.req = E.req or E.cur
-      E.cur = nil
-      ping()
-    end
+    onComplete(E.cb)
   end
 
   function E.tick()
@@ -171,10 +175,10 @@ if not E then
       if c == DINFO then
         if E.s == S.PING then onDevice(d) end
       elseif c == PENTRY and d then
-        if E.s == S.ENUM then
+        if E.s == S.ENUM or E.s == S.VBAND or E.s == S.VCHAN then
           onEntry(d)
-        elseif E.s >= S.WBAND and d[3] == E.wid then
-          step()
+        elseif E.s == S.WSEND and d[3] == E.sf then
+          E.cur = nil; E.s = S.READY  -- Send VTx の実行応答
         end
       end
     end
@@ -183,25 +187,38 @@ if not E then
       local el = getTime() - E.t
       if E.s == S.PING then
         if el > T_PING then ping() end
-      elseif E.s == S.ENUM then
-        if el > T_ENUM then
+      elseif E.s == S.ENUM or E.s == S.VBAND or E.s == S.VCHAN then
+        if el > T_READ then
           E.er = E.er + 1
-          if E.er > ENUM_RETRY then ping() else readField(E.li) end
+          if E.er <= READ_RETRY then readField(E.li)
+          elseif E.s == S.ENUM then ping()
+          else E.er = 0; retryWrite() end
         end
-      elseif E.s >= S.WBAND then
-        if el > ((E.s <= S.WCHAN) and T_WRITE or T_SEND) then onWriteTimeout() end
+      elseif E.s == S.WBAND then
+        -- ELRS は Band/Channel の書き込みに応答を返さないので、少し待って次へ
+        if el > T_GAP then write(E.cf, E.cur.cv, S.WCHAN) end
+      elseif E.s == S.WCHAN then
+        if el > T_GAP then E.s = S.VBAND; E.er = 0; readField(E.bf) end
+      elseif E.s == S.WSEND then
+        if el > T_SEND then
+          if E.wr < SEND_RETRY then E.wr = E.wr + 1; write(E.sf, 1, S.WSEND)
+          else E.cur = nil; E.s = S.READY end
+        end
       end
     end
 
     -- 書き込み要求は READY になり次第実行（書き込み中・列挙中の操作も捨てない。最後の操作が優先）
-    if E.s == S.READY and E.req and not E.out then startWrite() end
+    if E.s == S.READY and E.req and not E.out then
+      E.cur = E.req; E.req = nil
+      startWrite()
+    end
   end
 
   function E.request(b, c)
     E.req = { b = b, c = c }
   end
 
-  VTXQ_ENGINE_V2 = E
+  VTXQ_ENGINE_V3 = E
 end
 
 -- held: スイッチを押している間に何度 run() が呼ばれても要求は 1 回だけ
