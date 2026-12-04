@@ -23,7 +23,6 @@ local TYPE_TEXT_SEL   = 9
 local TYPE_FOLDER     = 11
 local TYPE_COMMAND    = 13
 local LCS_START     = 1
-local LCS_CONFIRMED = 4
 local BAND_NAMES = { "A", "B", "E", "F", "R" }
 local BAND_VALUES = { A = 1, B = 2, E = 3, F = 4, R = 5 }
 local FREQ = {
@@ -84,6 +83,7 @@ local favLookup = {}  -- { ["R1"]=true, ... } for O(1) lookup
 local exitScript = false
 local dirtyAll = false
 local bwItemsDirty = true  -- invalidate B&W item cache
+local bandDirty = false
 ---- [3] Favorites Persistence ----
 local function sortFavorites()
   table.sort(favorites, function(a, b)
@@ -552,7 +552,9 @@ local function continueApply()
   elseif crsf.state == State.WRITING_POWER then
     writeParam(crsf.sendFieldId, LCS_START, State.WRITING_SEND)
   elseif crsf.state == State.WRITING_SEND then
-    writeParam(crsf.sendFieldId, LCS_CONFIRMED, State.CONFIRMING)
+    -- ELRS 3.x runs "Send VTx" for any value below lcsCancel(5), so writing LCS_CONFIRMED would send twice
+    crsf.state = State.CONFIRMING
+    continueApply()
   elseif crsf.state == State.CONFIRMING then
     if pending.band then
       crsf.currentBand = pending.band
@@ -635,7 +637,6 @@ end
 local ui = {
   bandBtns = {},
 }
-local bandDirty = false
 local function updateBandUi()
   bandDirty = true
   bwItemsDirty = true
